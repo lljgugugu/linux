@@ -1190,6 +1190,9 @@ struct mm_struct {
 		} ____cacheline_aligned_in_smp;
 
 		struct maple_tree mm_mt;
+#ifdef CONFIG_TANGRAM_MAPPING_LUC
+		struct tangram_mapping_luc *mapping_luc;
+#endif
 
 		unsigned long mmap_base;	/* base of mmap area */
 		unsigned long mmap_legacy_base;	/* base of mmap area in bottom-up allocations */

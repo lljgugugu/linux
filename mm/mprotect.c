@@ -10,6 +10,7 @@
  */
 
 #include <linux/pagewalk.h>
+#include <linux/tangram_mapping.h>
 #include <linux/hugetlb.h>
 #include <linux/shm.h>
 #include <linux/mman.h>
@@ -840,6 +841,8 @@ mprotect_fixup(struct vma_iterator *vmi, struct mmu_gather *tlb,
 	vma_set_page_prot(vma);
 
 	change_protection(tlb, vma, start, end, mm_cp_flags);
+	tangram_edit_range(mm, start, end,
+			   vma_is_anonymous(vma) ? &vma->vm_page_prot : NULL);
 
 	if (vma_flags_test(&old_vma_flags, VMA_ACCOUNT_BIT) &&
 	    !vma_flags_test(&new_vma_flags, VMA_ACCOUNT_BIT))
@@ -899,7 +902,7 @@ static int do_mprotect_pkey(unsigned long start, size_t len,
 
 	reqprot = prot;
 
-	if (mmap_write_lock_killable(current->mm))
+	if (tangram_layout_lock(current->mm, start, len, 0, 0))
 		return -EINTR;
 
 	/*

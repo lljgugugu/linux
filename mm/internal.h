@@ -22,6 +22,24 @@
 /* Internal core VMA manipulation functions. */
 #include "vma.h"
 
+struct tg_layout_wait;
+#ifdef CONFIG_MMU
+unsigned long do_mmap_with_wait(struct file *file, unsigned long addr,
+				unsigned long len, unsigned long prot, unsigned long flags,
+				vma_flags_t vma_flags, unsigned long pgoff, unsigned long *populate,
+				struct list_head *uf, struct tg_layout_wait *wait);
+#else
+static inline unsigned long do_mmap_with_wait(struct file *file, unsigned long addr,
+					      unsigned long len, unsigned long prot,
+					      unsigned long flags,
+					      vma_flags_t vma_flags, unsigned long pgoff,
+					      unsigned long *populate,
+					      struct list_head *uf, struct tg_layout_wait *wait)
+{
+	return do_mmap(file, addr, len, prot, flags, vma_flags, pgoff, populate, uf);
+}
+#endif
+
 struct folio_batch;
 struct hstate;
 

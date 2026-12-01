@@ -311,6 +311,12 @@ struct prctl_mm_map {
 #define PR_SET_VMA		0x53564d41
 # define PR_SET_VMA_ANON_NAME		0
 
+/* Experimental, per-address-space anonymous PTE projection. */
+#define PR_TANGRAM_MM_UPDATE		0x54474d4d
+# define PR_TANGRAM_MM_DEFAULT		0
+# define PR_TANGRAM_MM_CUSTOM		1
+# define PR_TANGRAM_MM_QUERY		2
+
 #define PR_GET_AUXV			0x41555856
 
 #define PR_SET_MEMORY_MERGE		67

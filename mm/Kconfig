@@ -1511,6 +1511,15 @@ config LAZY_MMU_MODE_KUNIT_TEST
 
 	  If unsure, say N.
 
+config TANGRAM_MAPPING_LUC
+	bool "Tangram live replacement of anonymous PTE protection projection"
+	depends on X86_64 && MMU
+	help
+	  Allow a process to opt in to PMD-granular online replacement of
+	  anonymous PTE protection lookup. The hardware page tables and
+	  native fault, COW, layout and TLB transactions remain in use.
+	  The opt-in control is PR_TANGRAM_MM_UPDATE. If unsure, say N.
+
 source "mm/damon/Kconfig"
 
 endmenu

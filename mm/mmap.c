@@ -57,6 +57,8 @@
 #define CREATE_TRACE_POINTS
 #include <trace/events/mmap.h>
 
+#include <linux/tangram_mapping.h>
+
 #include "internal.h"
 
 #ifndef arch_mmap_check
@@ -341,6 +343,16 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
 			unsigned long pgoff, unsigned long *populate,
 			struct list_head *uf)
 {
+	/* Existing direct callers own mmap_lock and can hold VMA pointers. */
+	return do_mmap_with_wait(file, addr, len, prot, flags, vma_flags, pgoff,
+				 populate, uf, NULL);
+}
+
+unsigned long do_mmap_with_wait(struct file *file, unsigned long addr,
+				unsigned long len, unsigned long prot, unsigned long flags,
+				vma_flags_t vma_flags, unsigned long pgoff, unsigned long *populate,
+				struct list_head *uf, struct tg_layout_wait *wait)
+{
 	struct mm_struct *mm = current->mm;
 	int pkey = 0;
 
@@ -570,6 +582,12 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
 			vma_flags_set(&vma_flags, VMA_NORESERVE_BIT);
 	}
 
+	/* Use the actual arch/file-selected address and rounded length. The
+	 * caller can repeat selection from its original hint before any unmap,
+	 * VM charge, userfaultfd event or mmap_prepare callback has occurred.
+	 */
+	if (wait && tangram_layout_conflict(mm, addr, len, 0, 0, wait))
+		return -EAGAIN;
 	addr = mmap_region(file, addr, len, vma_flags, pgoff, uf);
 	if (!IS_ERR_VALUE(addr) &&
 	    (vma_flags_test(&vma_flags, VMA_LOCKED_BIT) ||

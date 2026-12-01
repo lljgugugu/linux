@@ -316,6 +316,8 @@ CATEGORY="mlock" run_test ./mlock2-tests
 
 CATEGORY="process_mrelease" run_test ./mrelease_test
 
+CATEGORY="tangram" run_test ./tangram_mapping
+
 CATEGORY="mremap" run_test ./mremap_test
 
 CATEGORY="hugetlb" run_test ./thuge-gen

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/mm.h>
+#include <linux/tangram_mapping.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/compiler.h>
@@ -575,16 +576,25 @@ unsigned long vm_mmap_pgoff(struct file *file, unsigned long addr,
 	ret = security_mmap_file(file, prot, flag);
 	if (!ret)
 		ret = fsnotify_mmap_perm(file, prot, off, len);
-	if (!ret) {
+	if (ret)
+		return ret;
+
+	for (;;) {
+		struct tg_layout_wait wait = {};
+
 		if (mmap_write_lock_killable(mm))
 			return -EINTR;
-		ret = do_mmap(file, addr, len, prot, flag, EMPTY_VMA_FLAGS, pgoff,
-			      &populate, &uf);
+		ret = do_mmap_with_wait(file, addr, len, prot, flag, EMPTY_VMA_FLAGS,
+					pgoff, &populate, &uf, &wait);
 		mmap_write_unlock(mm);
-		userfaultfd_unmap_complete(mm, &uf);
-		if (populate)
-			mm_populate(ret, populate);
+		if (!wait.progress)
+			break;
+		if (tangram_layout_wait(&wait))
+			return -EINTR;
 	}
+	userfaultfd_unmap_complete(mm, &uf);
+	if (populate)
+		mm_populate(ret, populate);
 	return ret;
 }
 

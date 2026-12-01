@@ -9,6 +9,7 @@
  */
 
 #include <linux/mm.h>
+#include <linux/tangram_mapping.h>
 #include <linux/mm_inline.h>
 #include <linux/hugetlb.h>
 #include <linux/shm.h>
@@ -68,6 +69,7 @@ struct vma_remap_struct {
 	bool populate_expand;		/* mlock()'d expanded, must populate. */
 	enum mremap_type remap_type;	/* expand, shrink, etc. */
 	bool mmap_locked;		/* Is mm currently write-locked? */
+	struct tg_layout_wait wait;	/* Set only before the first native mutation. */
 	unsigned long charged;		/* If VMA_ACCOUNT_BIT, # pgs to account */
 	bool vmi_needs_invalidate;	/* Is the VMA iterator invalidated? */
 };
@@ -971,6 +973,15 @@ static unsigned long vrm_set_new_addr(struct vma_remap_struct *vrm)
 	if (IS_ERR_VALUE(res))
 		return res;
 
+	/* DONTUNMAP without FIXED permits a hint. Expand-and-move chooses
+	 * its own hole. In both cases the chosen destination is authoritative.
+	 * Fixed moves were admitted as a whole before unmapping their targets.
+	 */
+	if (!(vrm->flags & MREMAP_FIXED) &&
+	    tangram_layout_conflict(current->mm, vrm->addr, vrm->old_len ?: PAGE_SIZE,
+				    res, vrm->new_len, &vrm->wait))
+		return -EAGAIN;
+
 	vrm->new_addr = res;
 	return 0;
 }
@@ -1422,6 +1433,10 @@ static unsigned long move_vma(struct vma_remap_struct *vrm)
 	 */
 	if (err && !new_vma)
 		return err;
+	if (!err) {
+		tangram_edit_range(mm, vrm->addr, vrm->addr + vrm->old_len, NULL);
+		tangram_edit_range(mm, vrm->new_addr, vrm->new_addr + vrm->new_len, NULL);
+	}
 
 	/*
 	 * If we failed to move page tables we still do total_vm increment
@@ -1647,6 +1662,9 @@ static unsigned long expand_vma(struct vma_remap_struct *vrm)
 	 * expand it in-place.
 	 */
 	if (vrm_can_expand_in_place(vrm)) {
+		if (tangram_layout_conflict(current->mm, vrm->addr, vrm->new_len,
+					    0, 0, &vrm->wait))
+			return -EAGAIN;
 		err = expand_vma_in_place(vrm);
 		if (err)
 			return err;
@@ -1694,6 +1712,9 @@ static unsigned long mremap_at(struct vma_remap_struct *vrm)
 		 * the needed commit accounting, and we indicate that the mmap
 		 * lock should be dropped.
 		 */
+		if (tangram_layout_conflict(current->mm, vrm->addr + vrm->new_len,
+					    vrm->delta, 0, 0, &vrm->wait))
+			return -EAGAIN;
 		res = shrink_vma(vrm, /* drop_lock= */true);
 		if (res)
 			return res;
@@ -2019,6 +2040,31 @@ static unsigned long remap_move(struct vma_remap_struct *vrm)
 	return res;
 }
 
+/* Admit a fixed operation before its first target unmap, including multi-VMA
+ * batches. Some files can override even MAP_FIXED and hugetlb can round the
+ * supplied length up after looking up the VMA. In those exceptional cases
+ * require the managed domain to have one owner for the native transaction.
+ */
+static bool fixed_layout_conflict(struct vma_remap_struct *vrm)
+{
+	struct mm_struct *mm = current->mm;
+	unsigned long len = vrm->old_len ?: PAGE_SIZE;
+	struct vm_area_struct *vma;
+
+	VMA_ITERATOR(vmi, mm, vrm->addr);
+
+	if (!tangram_layout_changing(mm))
+		return false;
+	for_each_vma_range(vmi, vma, size_add(vrm->addr, len)) {
+		if (is_vm_hugetlb_page(vma) ||
+		    (vma->vm_file && vma->vm_file->f_op->get_unmapped_area &&
+		     !vma_multi_allowed(vma)))
+			return tangram_layout_conflict(mm, 0, TASK_SIZE, 0, 0, &vrm->wait);
+	}
+	return tangram_layout_conflict(mm, vrm->addr, len,
+				       vrm->new_addr, vrm->new_len, &vrm->wait);
+}
+
 static unsigned long do_mremap(struct vma_remap_struct *vrm)
 {
 	struct mm_struct *mm = current->mm;
@@ -2041,6 +2087,11 @@ static unsigned long do_mremap(struct vma_remap_struct *vrm)
 		return -ENOMEM;
 	}
 
+	if ((vrm->flags & MREMAP_FIXED) && fixed_layout_conflict(vrm)) {
+		res = -EAGAIN;
+		goto out;
+	}
+
 	if (vrm_move_only(vrm)) {
 		res = remap_move(vrm);
 	} else {
@@ -2058,6 +2109,12 @@ out:
 
 	if (vrm->mmap_locked)
 		mmap_write_unlock(mm);
+
+	/* A mixed layout returns here before any destructive action. The
+	 * syscall restarts with fresh VMA lookup, constraints and placement.
+	 */
+	if (vrm->wait.progress)
+		return res;
 
 	/* VMA mlock'd + was expanded, so populated expanded region. */
 	if (!failed && vrm->populate_expand)
@@ -2092,7 +2149,7 @@ SYSCALL_DEFINE5(mremap, unsigned long, addr, unsigned long, old_len,
 	 * See Documentation/arch/arm64/tagged-address-abi.rst for more
 	 * information.
 	 */
-	struct vma_remap_struct vrm = {
+	const struct vma_remap_struct args = {
 		.addr = untagged_addr(addr),
 		.old_len = old_len,
 		.new_len = new_len,
@@ -2106,5 +2163,13 @@ SYSCALL_DEFINE5(mremap, unsigned long, addr, unsigned long, old_len,
 		.remap_type = MREMAP_INVALID, /* We set later. */
 	};
 
-	return do_mremap(&vrm);
+	for (;;) {
+		struct vma_remap_struct vrm = args;
+		unsigned long ret = do_mremap(&vrm);
+
+		if (!vrm.wait.progress)
+			return ret;
+		if (tangram_layout_wait(&vrm.wait))
+			return -EINTR;
+	}
 }

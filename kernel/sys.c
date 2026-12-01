@@ -12,6 +12,7 @@
 #include <linux/mman.h>
 #include <linux/reboot.h>
 #include <linux/prctl.h>
+#include <linux/tangram_mapping.h>
 #include <linux/highuid.h>
 #include <linux/fs.h>
 #include <linux/kmod.h>
@@ -2824,6 +2825,11 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
 			return -EINVAL;
 		error = PPC_SET_DEXCR_ASPECT(me, arg2, arg3);
 		break;
+#ifdef CONFIG_TANGRAM_MAPPING_LUC
+	case PR_TANGRAM_MM_UPDATE:
+		error = arg5 ? -EINVAL : tangram_mapping_update(me->mm, arg2, arg3, arg4);
+		break;
+#endif
 	case PR_SET_VMA:
 		error = prctl_set_vma(arg2, arg3, arg4, arg5);
 		break;

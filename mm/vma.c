@@ -10,6 +10,9 @@
  */
 #include "vma_internal.h"
 #include "vma.h"
+#ifdef CONFIG_TANGRAM_MAPPING_LUC
+#include <linux/tangram_mapping.h>
+#endif
 
 struct mmap_state {
 	struct mm_struct *mm;
@@ -1680,8 +1683,14 @@ int do_vmi_align_munmap(struct vma_iterator *vmi, struct vm_area_struct *vma,
 	if (error)
 		goto clear_tree_failed;
 
-	/* Point of no return */
+	/* Point of no return: the Maple tree now contains the hole. */
+#ifdef CONFIG_TANGRAM_MAPPING_LUC
+	if (tangram_edit_range(mm, start, end, NULL))
+		vms.unlock = false; /* Keep write protection through teardown. */
+#endif
 	vms_complete_munmap_vmas(&vms, &mas_detach);
+	if (unlock && !vms.unlock)
+		mmap_write_unlock(mm);
 	return 0;
 
 clear_tree_failed:
@@ -2919,6 +2928,10 @@ static unsigned long __mmap_region(struct file *file, unsigned long addr,
 			return error;
 	}
 
+#ifdef CONFIG_TANGRAM_MAPPING_LUC
+	tangram_edit_range(mm, addr, addr + len,
+			   vma_is_anonymous(vma) ? &vma->vm_page_prot : NULL);
+#endif
 	return addr;
 
 	/* Accounting was done by __mmap_setup(). */
@@ -3409,7 +3422,11 @@ int __vm_munmap(unsigned long start, size_t len, bool unlock)
 	LIST_HEAD(uf);
 	VMA_ITERATOR(vmi, mm, start);
 
+#ifdef CONFIG_TANGRAM_MAPPING_LUC
+	if (tangram_layout_lock(mm, start, len, 0, 0))
+#else
 	if (mmap_write_lock_killable(mm))
+#endif
 		return -EINTR;
 
 	ret = do_vmi_munmap(&vmi, mm, start, len, &uf, unlock);

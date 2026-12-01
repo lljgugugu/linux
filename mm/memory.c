@@ -41,6 +41,7 @@
 
 #include <linux/kernel_stat.h>
 #include <linux/mm.h>
+#include <linux/tangram_mapping.h>
 #include <linux/mm_inline.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/numa_balancing.h>
@@ -4031,6 +4032,7 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 	}
 
 	__folio_mark_uptodate(new_folio);
+	tangram_prepare_fault_shadow(vma, vmf->address);
 
 	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR, 0, mm,
 				vmf->address & PAGE_MASK,
@@ -4052,7 +4054,8 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 			inc_mm_counter(mm, MM_ANONPAGES);
 		}
 		flush_cache_page(vma, vmf->address, pte_pfn(vmf->orig_pte));
-		entry = folio_mk_pte(new_folio, vma->vm_page_prot);
+		entry = folio_mk_pte(new_folio, tangram_pte_projection(vma,
+					vmf->address, vma->vm_page_prot));
 		entry = pte_sw_mkyoung(entry);
 		if (unlikely(unshare)) {
 			if (pte_soft_dirty(vmf->orig_pte))
@@ -5387,16 +5390,16 @@ fallback:
 	return folio_prealloc(vma->vm_mm, vma, vmf->address, true);
 }
 
-void map_anon_folio_pte_nopf(struct folio *folio, pte_t *pte,
+static void __map_anon_folio_pte(struct folio *folio, pte_t *pte,
 		struct vm_area_struct *vma, unsigned long addr,
-		bool uffd_wp)
+		bool uffd_wp, pgprot_t prot, bool allow_write)
 {
 	const unsigned int nr_pages = folio_nr_pages(folio);
-	pte_t entry = folio_mk_pte(folio, vma->vm_page_prot);
+	pte_t entry = folio_mk_pte(folio, prot);
 
 	entry = pte_sw_mkyoung(entry);
 
-	if (vma->vm_flags & VM_WRITE)
+	if (allow_write && (vma->vm_flags & VM_WRITE))
 		entry = pte_mkwrite(pte_mkdirty(entry), vma);
 	if (uffd_wp)
 		entry = pte_mkuffd(entry);
@@ -5408,14 +5411,70 @@ void map_anon_folio_pte_nopf(struct folio *folio, pte_t *pte,
 	update_mmu_cache_range(NULL, vma, addr, pte, nr_pages);
 }
 
+void map_anon_folio_pte_nopf(struct folio *folio, pte_t *pte,
+		struct vm_area_struct *vma, unsigned long addr,
+		bool uffd_wp)
+{
+	__map_anon_folio_pte(folio, pte, vma, addr, uffd_wp,
+			     tangram_pte_projection(vma, addr, vma->vm_page_prot), true);
+}
+
 static void map_anon_folio_pte_pf(struct folio *folio, pte_t *pte,
-		struct vm_area_struct *vma, unsigned long addr, bool uffd_wp)
+		struct vm_area_struct *vma, unsigned long addr, bool uffd_wp, pgprot_t prot, bool allow_write)
 {
 	const unsigned int order = folio_order(folio);
 
-	map_anon_folio_pte_nopf(folio, pte, vma, addr, uffd_wp);
+	__map_anon_folio_pte(folio, pte, vma, addr, uffd_wp, prot, allow_write);
 	add_mm_counter(vma->vm_mm, MM_ANONPAGES, 1L << order);
 	count_mthp_stat(order, MTHP_STAT_ANON_FAULT_ALLOC);
+}
+
+/*
+ * Optional first-read allocation. Use the VMA's NUMA policy, ordinary
+ * movable user memory and native zeroing. Neither the page allocator nor
+ * the memcg charge may enter direct reclaim or trigger the OOM killer.
+ */
+static struct folio *try_private_read_folio(struct vm_area_struct *vma,
+		unsigned long addr)
+{
+	gfp_t gfp = (GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM) |
+		    __GFP_NOWARN | __GFP_NOMEMALLOC;
+	struct folio *folio;
+
+	folio = vma_alloc_folio(gfp, 0, vma, addr);
+	if (!folio)
+		return NULL;
+	if (mem_cgroup_charge(folio, vma->vm_mm, gfp)) {
+		folio_put(folio);
+		return NULL;
+	}
+	folio_throttle_swaprate(folio, gfp);
+	if (user_alloc_needs_zeroing())
+		clear_user_highpage(&folio->page, addr);
+	return folio;
+}
+
+/*
+ * Called with the PTL held. Return false to prepare an optional private
+ * folio outside the PTL. Leaving this scope drops any window locks first.
+ */
+static bool map_read_zero_page(struct vm_fault *vmf, bool tried_private)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	unsigned long addr = vmf->address;
+	pte_t entry;
+
+	CLASS(tangram_read, guard)(vmf);
+
+	if (!tried_private && guard.mode == TANGRAM_READ_CUSTOM_GUARDED &&
+	    READ_ONCE(vma->anon_vma))
+		return false;
+
+	entry = pte_mkspecial(pfn_pte(zero_pfn(addr), vma->vm_page_prot));
+	if (vmf_orig_pte_uffd_wp(vmf))
+		entry = pte_mkuffd(entry);
+	set_pte_at(vma->vm_mm, addr, vmf->pte, entry);
+	return true;
 }
 
 /*
@@ -5431,7 +5490,7 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	struct folio *folio;
 	vm_fault_t ret = 0;
 	int nr_pages;
-	pte_t entry;
+	bool private_read = false;
 
 	/* File mapping without ->vm_ops ? */
 	if (vma->vm_flags & VM_SHARED)
@@ -5443,12 +5502,12 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	 */
 	if (pte_alloc(vma->vm_mm, vmf->pmd))
 		return VM_FAULT_OOM;
+	tangram_prepare_fault_shadow(vma, addr);
 
 	/* Use the zero-page for reads */
 	if (!(vmf->flags & FAULT_FLAG_WRITE) &&
 			!mm_forbids_zeropage(vma->vm_mm)) {
-		entry = pte_mkspecial(pfn_pte(zero_pfn(vmf->address),
-						vma->vm_page_prot));
+retry_zero:
 		vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd,
 				vmf->address, &vmf->ptl);
 		if (!vmf->pte)
@@ -5465,16 +5524,28 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 			pte_unmap_unlock(vmf->pte, vmf->ptl);
 			return handle_userfault(vmf, VM_UFFD_MISSING);
 		}
-		if (vmf_orig_pte_uffd_wp(vmf))
-			entry = pte_mkuffd(entry);
-		set_pte_at(vma->vm_mm, addr, vmf->pte, entry);
+		/*
+		 * Avoid allocating an anon_vma for an optional read. A VMA
+		 * that has already faulted a private page has a stable source
+		 * under the fault's VMA or mmap read lock. Reacquire the
+		 * window guard even when falling back after a failed attempt.
+		 */
+		if (!map_read_zero_page(vmf, private_read)) {
+			private_read = true;
+			pte_unmap_unlock(vmf->pte, vmf->ptl);
+			vmf->pte = NULL;
+			folio = try_private_read_folio(vma, addr);
+			if (!folio)
+				goto retry_zero;
+			goto have_folio;
+		}
 
 		/* No need to invalidate - it was non-present before */
 		update_mmu_cache(vma, addr, vmf->pte);
 		goto unlock;
 	}
 
-	/* Allocate our own private page. */
+	/* Required allocation. VM_FAULT_RETRY may have released the VMA lock. */
 	ret = vmf_anon_prepare(vmf);
 	if (ret)
 		return ret;
@@ -5485,6 +5556,7 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	if (!folio)
 		goto oom;
 
+have_folio:
 	nr_pages = folio_nr_pages(folio);
 	addr = ALIGN_DOWN(vmf->address, nr_pages * PAGE_SIZE);
 
@@ -5516,8 +5588,24 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 		folio_put(folio);
 		return handle_userfault(vmf, VM_UFFD_MISSING);
 	}
-	map_anon_folio_pte_pf(folio, vmf->pte, vma, addr,
-			      vmf_orig_pte_uffd_wp(vmf));
+	if (private_read) {
+		CLASS(tangram_read, guard)(vmf);
+
+		/* No PTE or rmap was published if ownership changed while allocating. */
+		if (guard.mode != TANGRAM_READ_CUSTOM_GUARDED)
+			goto release;
+		/*
+		 * A projection lookup would reacquire the guard's leaf lock.
+		 * Commit with the authoritative VMA protection.
+		 */
+		map_anon_folio_pte_pf(folio, vmf->pte, vma, addr,
+				      vmf_orig_pte_uffd_wp(vmf), vma->vm_page_prot, false);
+	} else {
+		pgprot_t prot = tangram_pte_projection(vma, addr, vma->vm_page_prot);
+
+		map_anon_folio_pte_pf(folio, vmf->pte, vma, addr,
+				      vmf_orig_pte_uffd_wp(vmf), prot, true);
+	}
 unlock:
 	if (vmf->pte)
 		pte_unmap_unlock(vmf->pte, vmf->ptl);
